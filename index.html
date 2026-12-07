@@ -2187,8 +2187,9 @@
         /* ============================ AI REPORT (EXACT TEMPLATE + OPTIONAL NOTE) ============================ */
         /* The key lives in localStorage on this device only: never in the file, never a default. */
         const AI_KEY_STORAGE = NS + ':gemini_key';
-        const AI_MODEL = 'gemini-3.5-flash';
-        const AI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/' + AI_MODEL + ':generateContent';
+        const AI_MODELS = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-flash-latest'];
+        const AI_MODEL_STORAGE = NS + ':gemini_model';
+        const AI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/';
         const AI_MAX_OUTPUT_TOKENS = 900;
         let lastReportText = '';
 
@@ -2445,10 +2446,17 @@
             ].join('\n');
         }
 
-        async function requestGemini(prompt) {
+        function getLastSuccessfulModel() {
+            try { return localStorage.getItem(AI_MODEL_STORAGE) || ''; } catch (e) { return ''; }
+        }
+        function storeLastSuccessfulModel(model) {
+            try { localStorage.setItem(AI_MODEL_STORAGE, model); } catch (e) {}
+        }
+
+        async function requestGemini(model, prompt) {
             const key = getApiKey();
             if (!key) { const e = new Error('no key'); e.code = 'NO_KEY'; throw e; }
-            const url = AI_ENDPOINT + '?key=' + encodeURIComponent(key);
+            const url = AI_ENDPOINT + encodeURIComponent(model) + ':generateContent?key=' + encodeURIComponent(key);
             const body = {
                 contents: [{ role: 'user', parts: [{ text: prompt }] }],
                 generationConfig: { maxOutputTokens: AI_MAX_OUTPUT_TOKENS }
@@ -2471,6 +2479,35 @@
             const text = extractGeminiText(data);
             if (!text) { const e = new Error('empty'); e.code = 'EMPTY'; throw e; }
             return text;
+        }
+
+        async function requestGeminiWithFallback(prompt, loadingText) {
+            const preferred = getLastSuccessfulModel();
+            const models = preferred && AI_MODELS.indexOf(preferred) !== -1
+                ? [preferred].concat(AI_MODELS.filter(function (model) { return model !== preferred; }))
+                : AI_MODELS.slice();
+            let lastErr = null;
+            let transientFailures = 0;
+            const retryDelays = [800, 1600];
+            for (let i = 0; i < models.length; i++) {
+                const model = models[i];
+                try {
+                    const note = await requestGemini(model, prompt);
+                    storeLastSuccessfulModel(model);
+                    return { note: note, model: model };
+                } catch (err) {
+                    lastErr = err;
+                    if (err && err.code === 'HTTP' && (err.status === 503 || err.status === 429) && i < models.length - 1) {
+                        const delay = retryDelays[transientFailures];
+                        if (delay) {
+                            transientFailures++;
+                            if (loadingText) loadingText.textContent = 'الخدمة مشغولة (' + err.status + ') — تجربة موديل آخر...';
+                            await sleep(delay);
+                        }
+                    }
+                }
+            }
+            throw lastErr || new Error('Gemini unavailable');
         }
 
         function noteErrorText(err) {
@@ -2520,24 +2557,15 @@
             if (loadingText) loadingText.textContent = 'جاري طلب ملاحظة قصيرة من Gemini...';
 
             try {
-                let note;
-                try {
-                    note = await requestGemini(buildNotePrompt(target));
-                } catch (firstErr) {
-                    if (firstErr && firstErr.code === 'HTTP' && firstErr.status === 503) {
-                        if (loadingText) loadingText.textContent = 'الخدمة مشغولة (503) — إعادة المحاولة مرة واحدة...';
-                        await sleep(1800);
-                        note = await requestGemini(buildNotePrompt(target));
-                    } else { throw firstErr; }
-                }
-                showReport(text + '\n\nملاحظة: ' + note.replace(/\s+/g, ' ').trim(),
+                const result = await requestGeminiWithFallback(buildNotePrompt(target), loadingText);
+                showReport(text + '\n\nملاحظة: ' + result.note.replace(/\s+/g, ' ').trim(),
                     'تقرير الساعات لشهر ' + monthLabel(activeMonth),
-                    'التقرير محسوب داخل الصفحة، والملاحظة من Gemini (' + AI_MODEL + ').');
+                    'التقرير محسوب داخل الصفحة، والملاحظة من Gemini (' + result.model + ').');
             } catch (err) {
                 showAiState({
                     tone: 'error',
                     title: 'التقرير جاهز، لكن الملاحظة لم تُضف',
-                    text: noteErrorText(err) + ' التقرير بالأرقام أعلاه كامل ويمكن نسخه الآن.',
+                    text: 'التقرير جاهز بالكامل. تعذر جلب الملاحظة الاختيارية فقط بسبب: ' + noteErrorText(err) + ' ويمكنك نسخ التقرير الآن.',
                     detail: (err && err.apiMessage) || '',
                     action: openSettingsAction()
                 });
